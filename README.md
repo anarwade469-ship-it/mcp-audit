@@ -1,3 +1,5 @@
+![mcp-audit banner](assets/banner.png)
+
 # mcp-audit
 
 **Open-source, zero-cost AI Agent & MCP (Model Context Protocol) Security Scanner**
@@ -161,6 +163,7 @@ Open `http://127.0.0.1:8000` in your browser to:
 ```text
 mcp-audit/
 ├── assets/
+│   ├── banner.png          # Hero banner
 │   ├── dashboard.jpg       # Live Dark-Mode Web Scorecard screenshot
 │   └── pdf-report.png      # Executive PDF Security Audit Report screenshot
 ├── mcp_audit/
