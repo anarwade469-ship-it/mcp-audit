@@ -2,10 +2,11 @@
 
 **Open-source, zero-cost AI Agent & MCP (Model Context Protocol) Security Scanner**
 
-![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-06B6D4?style=flat-square)
-![License: MIT](https://img.shields.io/badge/license-MIT-10B981?style=flat-square)
-![Zero API Keys](https://img.shields.io/badge/LLM%20API%20Keys-None%20Required-0B1020?style=flat-square)
-![SAST Engine](https://img.shields.io/badge/engine-AST%20%2B%20Regex%20%2B%20Unicode-10B981?style=flat-square)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-mcp--audit.onrender.com-10B981?style=flat-square&logo=render&logoColor=white)](https://mcp-audit.onrender.com)
+![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-06B6D4?style=flat-square&logo=python&logoColor=white)
+![Tests: 29 passed](https://img.shields.io/badge/Tests-29%20passed-10B981?style=flat-square&logo=pytest&logoColor=white)
+![Zero API Keys](https://img.shields.io/badge/Zero%20API%20Keys-100%25%20Deterministic-0B1020?style=flat-square)
+![License: MIT](https://img.shields.io/badge/License-MIT-10B981?style=flat-square)
 
 `mcp-audit` is a fast, deterministic static security analyzer purpose-built for **Model Context Protocol (MCP) servers** and AI agent toolchains. It detects tool poisoning, hidden prompt injection, shell/code execution sinks, unsanitized filesystem traversal, and hardcoded credentials—without requiring any paid LLM API keys or external SaaS calls.
 
@@ -13,9 +14,82 @@
 
 ## Live Demo
 
-Deploy in 1 click using the bundled [render.yaml](render.yaml) blueprint (`uvicorn web.app:app --host 0.0.0.0 --port $PORT`).
+Try the live hosted dashboard at **[https://mcp-audit.onrender.com](https://mcp-audit.onrender.com)** or deploy your own instance in 1 click using the bundled [render.yaml](render.yaml) blueprint (`uvicorn web.app:app --host 0.0.0.0 --port $PORT`).
 
 > **Note:** The free Render demo may take ~30–50 seconds to wake up on the first request.
+
+---
+
+## Screenshots
+
+### Live Dark-Mode Web Scorecard at [mcp-audit.onrender.com](https://mcp-audit.onrender.com)
+
+![Live Dark-Mode Web Scorecard at mcp-audit.onrender.com](assets/dashboard.jpg)
+
+### Executive PDF Security Audit Report
+
+![Executive PDF Security Audit Report](assets/pdf-report.png)
+
+---
+
+## Architecture Diagram
+
+```mermaid
+flowchart LR
+    subgraph IN["Inputs"]
+        CLI["CLI (mcp-audit scan)"]
+        WEB["Web UI (Dark-Mode Dashboard)"]
+        GH["GitHub Repo URL"]
+        SNIP["Pasted Code / JSON Snippet"]
+    end
+
+    subgraph ING["Hardened Ingestion"]
+        ALLOW["Strict HTTPS github.com Allowlist"]
+        FETCH["Direct Archive Fetch (main/master -> API)"]
+        LIMITS["20 MB Stream Cap & Per-IP Rate Limit"]
+        ZIPGUARD["2,500-File Zip-Bomb & Zip-Slip Guard"]
+        ALLOW --> FETCH --> LIMITS --> ZIPGUARD
+    end
+
+    subgraph SCAN["4 Deterministic Scanners"]
+        PI["MCP-PI: Prompt Injection, Tool Poisoning & Unicode"]
+        CMD["MCP-CMD: AST Shell & Code Execution"]
+        PATH["MCP-PATH: AST & Node.js Path Traversal"]
+        SEC["MCP-SEC: Secrets, Tokens & .env Leaks"]
+    end
+
+    subgraph OUT["Outputs"]
+        GRADE["0-100 Grade A+..F"]
+        DIFF["Before/After Remediation Diffs"]
+        EXPORT["Executive PDF / JSON / Markdown"]
+    end
+
+    CLI --> SCAN
+    SNIP --> SCAN
+    WEB --> GH
+    WEB --> SNIP
+    GH --> ALLOW
+    ZIPGUARD --> SCAN
+    PI --> GRADE
+    CMD --> GRADE
+    PATH --> GRADE
+    SEC --> GRADE
+    GRADE --> DIFF --> EXPORT
+```
+
+---
+
+## Real-World Detection Benchmark
+
+Verified end-to-end CLI scan results on bundled reference servers and public MCP repositories (`mcp-audit scan <target>`):
+
+| Target | Grade | Score | Files Scanned | Scan Time | Findings Breakdown | Notes |
+| :--- | :---: | :---: | :---: | :---: | :--- | :--- |
+| `samples/vulnerable_mcp.py` | **F** | `0/100` | `1` | `12.85 ms` | `12` (`6 CRITICAL, 6 HIGH, 0 MEDIUM, 0 LOW`) | Covers all 4 vulnerability categories (`MCP-PI`, `MCP-CMD`, `MCP-PATH`, `MCP-SEC`) |
+| `samples/safe_mcp.py` | **A+** | `100/100` | `1` | `10.75 ms` | `0` (`0 CRITICAL, 0 HIGH, 0 MEDIUM, 0 LOW`) | Clean hardened MCP server reference (`0` false positives) |
+| [`LaurieWired/GhidraMCP`](https://github.com/LaurieWired/GhidraMCP) | **A** | `97/100` | `8` | `311.89 ms` | `1` (`0 CRITICAL, 0 HIGH, 0 MEDIUM, 1 LOW`) | `0` CRITICAL/HIGH false positives |
+| [`modelcontextprotocol/servers`](https://github.com/modelcontextprotocol/servers) | **F** | `4/100` | `136` | `5624.68 ms` | `8` (`0 CRITICAL, 6 HIGH, 0 MEDIUM, 2 LOW`) | `0` BOM-strip CRITICAL FPs, `0` literal `Path`/`fd` FPs |
+| [`oraios/serena`](https://github.com/oraios/serena) | **F** | `0/100` | `239` | `20073.3 ms` | `312` (`12 CRITICAL, 210 HIGH, 0 MEDIUM, 90 LOW`) | Catches `MCP-CMD-002 CRITICAL` at `src/serena/util/shell.py:30` (matching [GHSA-37h2-6p4f-mp3q](https://github.com/oraios/serena/security/advisories/GHSA-37h2-6p4f-mp3q)) |
 
 ---
 
@@ -86,6 +160,9 @@ Open `http://127.0.0.1:8000` in your browser to:
 
 ```text
 mcp-audit/
+├── assets/
+│   ├── dashboard.jpg       # Live Dark-Mode Web Scorecard screenshot
+│   └── pdf-report.png      # Executive PDF Security Audit Report screenshot
 ├── mcp_audit/
 │   ├── __init__.py
 │   ├── __main__.py
@@ -109,8 +186,9 @@ mcp-audit/
 │   ├── vulnerable_mcp.py   # Intentional multi-category vulnerable MCP demo
 │   └── safe_mcp.py         # Hardened reference MCP server
 ├── tests/
-│   └── test_scanners.py    # Comprehensive pytest suite
+│   └── test_scanners.py    # Comprehensive pytest suite (29 tests)
 ├── pyproject.toml
+├── render.yaml             # 1-click Render deployment blueprint
 ├── requirements.txt
 └── README.md
 ```

@@ -207,6 +207,33 @@ def test_path_traversal_detects_js_fs_readfile() -> None:
     assert findings[0].rule_id == "MCP-PATH-004"
 
 
+def test_path_traversal_exempts_js_file_descriptors_but_catches_dynamic_paths() -> None:
+    fd_safe_ts = (
+        'import fs from "fs";\n'
+        "export function rwOpenedHandles(fd: number, fileDescriptor: number, fileHandle: number, buf: Buffer) {\n"
+        "  fs.readFile(fd, (err, data) => data);\n"
+        '  fs.writeFile(fd, "ok", "utf-8", () => {});\n'
+        '  fs.readFileSync(fileDescriptor, "utf8");\n'
+        "  fs.writeFileSync(fileHandle, buf);\n"
+        "}\n"
+    )
+    assert scan_path_traversal("fd_safe.ts", fd_safe_ts) == []
+
+    dynamic_ts = (
+        'import fs from "fs";\n'
+        'import path from "path";\n'
+        "export function rwDynamic(base: string, name: string, userPath: string, userInput: string) {\n"
+        '  fs.readFile(userPath, "utf8", () => {});\n'
+        '  fs.readFileSync(userPath, "utf8");\n'
+        '  fs.writeFileSync(path.join(base, name), "payload");\n'
+        "  fs.unlinkSync(userInput);\n"
+        "}\n"
+    )
+    findings = scan_path_traversal("dynamic.ts", dynamic_ts)
+    assert len(findings) == 4
+    assert all(f.rule_id == "MCP-PATH-004" for f in findings)
+
+
 def test_path_traversal_downgrades_generic_path_and_skips_expanduser_resolve() -> None:
     cli_config_code = (
         "from pathlib import Path\n"

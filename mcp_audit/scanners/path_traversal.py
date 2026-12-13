@@ -674,6 +674,8 @@ _JS_FS_CALL_RE = re.compile(
 _JS_BOUNDARY_RE = re.compile(
     r"path\s*\.\s*resolve[\s\S]*?(?:\.startsWith\s*\(|path\s*\.\s*relative\s*\()"
 )
+_JS_FD_ARG_FUNCS = frozenset({"readFile", "writeFile", "readFileSync", "writeFileSync"})
+_JS_FD_IDENTIFIERS = frozenset({"fd", "fileDescriptor", "fileHandle"})
 
 
 def _scan_js_ts(file_path: str, content: str) -> list[Finding]:
@@ -685,8 +687,11 @@ def _scan_js_ts(file_path: str, content: str) -> list[Finding]:
     findings: list[Finding] = []
     seen_lines: set[int] = set()
     for match in _JS_FS_CALL_RE.finditer(stripped):
+        func_name = match.group(1)
         arg = match.group(2).strip()
         if (arg.startswith(("'", '"')) and arg.endswith(("'", '"')) and ".." not in arg):
+            continue
+        if func_name in _JS_FD_ARG_FUNCS and arg in _JS_FD_IDENTIFIERS:
             continue
         line_no = stripped.count("\n", 0, match.start()) + 1
         if line_no in seen_lines:
