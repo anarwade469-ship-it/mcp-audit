@@ -87,6 +87,33 @@ def test_prompt_injection_detects_json_schema_poisoning() -> None:
     assert any(f.rule_id == "MCP-PI-002" for f in findings)
 
 
+def test_prompt_injection_allows_escaped_bom_stripping_but_catches_raw_unicode() -> None:
+    benign_bom_code = "\n".join(
+        [
+            'BOM = "\\ufeff"',
+            "def normalize_text(text: str) -> str:",
+            '    if text.startswith("\\ufeff"):',
+            '        text = text.lstrip("\\ufeff")',
+            "    text = text.strip('\\ufeff').replace('\\uFEFF', '')",
+            '    return text.rstrip("\\U0000feff")',
+        ]
+    )
+    assert scan_prompt_injection("bom_strip.py", benign_bom_code) == []
+
+    # Raw invisible U+FEFF embedded inside source, zero-width U+200B, bidi U+202E, and Unicode Tags
+    # must all remain flagged as CRITICAL MCP-PI-001.
+    raw_unicode_cases = [
+        'msg = "raw\ufeffbom"\n',
+        'msg = "zero\u200bwidth"\n',
+        'msg = "bidi\u202eoverride"\n',
+        'msg = "tag\U000e0041hidden"\n',
+    ]
+    for sample in raw_unicode_cases:
+        findings = scan_prompt_injection("trojan.py", sample)
+        assert any(f.rule_id == "MCP-PI-001" for f in findings)
+        assert all(f.severity == Severity.CRITICAL for f in findings if f.rule_id == "MCP-PI-001")
+
+
 # ---------------------------------------------------------------------------
 # 2. Command & Code Execution Scanner
 # ---------------------------------------------------------------------------
@@ -212,6 +239,44 @@ def test_path_traversal_downgrades_generic_path_and_skips_expanduser_resolve() -
     tool_findings = scan_path_traversal("tools.py", tool_code)
     assert len(tool_findings) >= 2
     assert all(f.severity == Severity.HIGH for f in tool_findings)
+
+
+def test_path_traversal_allows_constant_trailing_segments_and_tempfile_bases() -> None:
+    safe_literal_and_temp_code = (
+        "import os\n"
+        "import tempfile\n"
+        "from pathlib import Path\n"
+        "from tempfile import TemporaryDirectory, mkdtemp\n"
+        "def write_safe(base: str, subdir: str) -> str:\n"
+        '    cfg = Path(base, "hardcoded_literal.json")\n'
+        '    raw_cfg = os.path.join(base, "hardcoded_literal")\n'
+        '    nested = Path(os.path.join(base, "memories", "global"))\n'
+        "    tmp_a = tempfile.mkdtemp()\n"
+        '    (Path(tmp_a) / "article.json").write_text("ok", encoding="utf-8")\n'
+        "    tmp_b = mkdtemp()\n"
+        '    with open(os.path.join(tmp_b, subdir), "w", encoding="utf-8") as fh:\n'
+        '        fh.write("ok")\n'
+        "    with TemporaryDirectory() as tmp_c:\n"
+        '        target = Path(tmp_c) / "state.json"\n'
+        '        target.write_text(nested.name)\n'
+        "    return cfg.read_text(encoding='utf-8') + raw_cfg\n"
+    )
+    assert scan_path_traversal("safe_paths.py", safe_literal_and_temp_code) == []
+
+    real_traversal_code = (
+        "import os\n"
+        "from pathlib import Path\n"
+        "BASE = '/srv/data'\n"
+        "def bad(user_input: str, user_file: str, dynamic_path: str) -> str:\n"
+        "    a = Path(user_input)\n"
+        "    b = os.path.join(BASE, user_file)\n"
+        '    c = Path(BASE, "..", "secret.txt")\n'
+        "    with open(dynamic_path, 'r', encoding='utf-8') as fh:\n"
+        "        return str(a) + b + str(c) + fh.read()\n"
+    )
+    bad_findings = scan_path_traversal("bad_paths.py", real_traversal_code)
+    bad_rules = {f.rule_id for f in bad_findings}
+    assert {"MCP-PATH-001", "MCP-PATH-002", "MCP-PATH-003"}.issubset(bad_rules)
 
 
 def test_engine_skips_tests_docs_examples_by_default_and_respects_include_tests(tmp_path: Path) -> None:

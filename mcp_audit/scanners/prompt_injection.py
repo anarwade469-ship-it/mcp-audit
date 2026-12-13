@@ -156,12 +156,15 @@ def _build_invisible_finding(
     text: str,
     *,
     allow_first_bom: bool = False,
+    ignore_escaped_bom: bool = False,
 ) -> Finding | None:
     """Inspect a line or string literal and build a Finding if invisible chars exist."""
     detected: list[str] = []
     raw_tags: list[str] = []
     for pos, ch in enumerate(text):
         cp = ord(ch)
+        if ignore_escaped_bom and cp == 0xFEFF:
+            continue
         if not is_invisible_or_bidi(cp, allow_leading_bom=(allow_first_bom and pos == 0)):
             continue
         label = INVISIBLE_CHAR_NAMES.get(cp, "UNICODE TAG CHARACTER")
@@ -481,7 +484,9 @@ def _scan_python_string_constants_unicode(file_path: str, content: str, lines: l
             continue
         if node.lineno in seen_lines:
             continue
-        finding = _build_invisible_finding(file_path, lines, node.lineno, node.value)
+        finding = _build_invisible_finding(
+            file_path, lines, node.lineno, node.value, ignore_escaped_bom=True
+        )
         if finding is not None:
             seen_lines.add(node.lineno)
             findings.append(finding)

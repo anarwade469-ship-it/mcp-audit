@@ -30,6 +30,7 @@ _MCP_TOOL_DECORATOR_ATTRS = frozenset(
     {"tool", "call_tool", "resource", "read_resource", "prompt", "get_prompt"}
 )
 _MCP_TOOL_DECORATOR_NAMES = frozenset({"tool", "mcp_tool"})
+_TEMPFILE_DIR_FUNCS = frozenset({"mkdtemp", "TemporaryDirectory"})
 
 _VULN_PYTHON_EXAMPLE = """@mcp.tool()
 def read_note(filename: str) -> str:
@@ -73,6 +74,13 @@ def _is_constant_safe_path(node: ast.expr) -> bool:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return ".." not in node.value.split("/") and ".." not in node.value.split("\\")
     return False
+
+
+def _all_trailing_segments_constant_safe(call: ast.Call) -> bool:
+    """Return True for Path(base, 'lit', ...) or os.path.join(base, 'lit', ...)."""
+    return len(call.args) >= 2 and all(
+        _is_constant_safe_path(arg) for arg in call.args[1:]
+    )
 
 
 def _only_static_path_base(node: ast.expr) -> bool:
@@ -169,6 +177,10 @@ class _ScopeScanner:
         os_path_aliases: set[str],
         join_aliases: set[str],
         *,
+        tempfile_aliases: set[str] | None = None,
+        mkdtemp_aliases: set[str] | None = None,
+        tempdir_cls_aliases: set[str] | None = None,
+        initial_temp_dirs: set[str] | None = None,
         is_tool_handler: bool = False,
     ) -> None:
         self.file_path = file_path
@@ -179,8 +191,12 @@ class _ScopeScanner:
         self.os_aliases = os_aliases
         self.os_path_aliases = os_path_aliases
         self.join_aliases = join_aliases
+        self.tempfile_aliases = tempfile_aliases or set()
+        self.mkdtemp_aliases = mkdtemp_aliases or set()
+        self.tempdir_cls_aliases = tempdir_cls_aliases or set()
         self.is_tool_handler = is_tool_handler
 
+        self.temp_dir_vars: set[str] = set(initial_temp_dirs or set()) - param_names
         self.tainted_vars: set[str] = set(param_names)
         self.validated_vars: set[str] = set()
         self.findings: list[Finding] = []
@@ -252,11 +268,89 @@ class _ScopeScanner:
                 return True
         return False
 
+    def _is_tempfile_call(self, expr: ast.expr) -> bool:
+        """Return True if expr creates a dedicated temp directory via tempfile."""
+        if not isinstance(expr, ast.Call):
+            return False
+        func = expr.func
+        if isinstance(func, ast.Attribute):
+            return (
+                isinstance(func.value, ast.Name)
+                and func.value.id in self.tempfile_aliases
+                and func.attr in _TEMPFILE_DIR_FUNCS
+            )
+        if isinstance(func, ast.Name):
+            return func.id in self.mkdtemp_aliases or func.id in self.tempdir_cls_aliases
+        return False
+
+    def _is_temp_dir_expr(self, expr: ast.expr) -> bool:
+        """Return True if expr resolves directly under a tempfile.mkdtemp/TemporaryDirectory root."""
+        if self._is_tempfile_call(expr):
+            return True
+        if isinstance(expr, ast.Name):
+            return expr.id in self.temp_dir_vars
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+            return self._is_temp_dir_expr(expr.left) and _is_constant_safe_path(expr.right)
+        if isinstance(expr, ast.Call):
+            if self._is_path_constructor(expr) or self._is_os_path_join(expr):
+                return bool(expr.args) and self._is_temp_dir_expr(expr.args[0])
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr in {
+                "resolve",
+                "expanduser",
+                "absolute",
+                "joinpath",
+            }:
+                if expr.func.attr == "joinpath" and not all(
+                    _is_constant_safe_path(arg) for arg in expr.args
+                ):
+                    return False
+                return self._is_temp_dir_expr(expr.func.value)
+        return False
+
+    def _collect_temp_dir_vars(self, wrapper: ast.Module) -> None:
+        """Track variables bound to tempfile.mkdtemp() / tempfile.TemporaryDirectory()."""
+        changed = True
+        while changed:
+            changed = False
+            for node in ast.walk(wrapper):
+                if isinstance(node, (ast.With, ast.AsyncWith)):
+                    for item in node.items:
+                        if self._is_tempfile_call(item.context_expr) and isinstance(
+                            item.optional_vars, ast.Name
+                        ):
+                            name = item.optional_vars.id
+                            if name not in self.temp_dir_vars:
+                                self.temp_dir_vars.add(name)
+                                self.tainted_vars.discard(name)
+                                changed = True
+                elif (
+                    isinstance(node, ast.Assign)
+                    and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                    and self._is_temp_dir_expr(node.value)
+                ):
+                    name = node.targets[0].id
+                    if name not in self.temp_dir_vars:
+                        self.temp_dir_vars.add(name)
+                        self.tainted_vars.discard(name)
+                        changed = True
+                elif (
+                    isinstance(node, ast.AnnAssign)
+                    and isinstance(node.target, ast.Name)
+                    and node.value is not None
+                    and self._is_temp_dir_expr(node.value)
+                ):
+                    name = node.target.id
+                    if name not in self.temp_dir_vars:
+                        self.temp_dir_vars.add(name)
+                        self.tainted_vars.discard(name)
+                        changed = True
+
     def _is_tainted_expr(self, expr: ast.expr) -> bool:
-        if _is_constant_safe_path(expr) or _only_static_path_base(expr):
+        if _is_constant_safe_path(expr) or _only_static_path_base(expr) or self._is_temp_dir_expr(expr):
             return False
         if isinstance(expr, ast.Name):
-            if expr.id in self.validated_vars:
+            if expr.id in self.validated_vars or expr.id in self.temp_dir_vars:
                 return False
             return expr.id in self.tainted_vars
         if isinstance(expr, ast.JoinedStr):
@@ -267,6 +361,8 @@ class _ScopeScanner:
             if self._expr_uses_validated_helper(expr):
                 return False
             if self._is_os_path_join(expr) or self._is_path_constructor(expr):
+                if _all_trailing_segments_constant_safe(expr):
+                    return False
                 return not _only_static_path_base(expr)
             if isinstance(expr.func, ast.Attribute) and expr.func.attr == "format":
                 return True
@@ -327,6 +423,7 @@ class _ScopeScanner:
             return
 
         wrapper = ast.Module(body=stmts, type_ignores=[])
+        self._collect_temp_dir_vars(wrapper)
         expanduser_path_ids = self._collect_expanduser_resolved_path_ids(wrapper)
         io_vars, io_lines = self._collect_io_context(wrapper)
 
@@ -358,6 +455,8 @@ class _ScopeScanner:
                 continue
 
             if self._is_os_path_join(node):
+                if self._is_temp_dir_expr(node) or _all_trailing_segments_constant_safe(node):
+                    continue
                 dynamic_args = [arg for arg in node.args[1:] if not _is_constant_safe_path(arg)]
                 if dynamic_args:
                     join_lines.add(node.lineno)
@@ -372,7 +471,24 @@ class _ScopeScanner:
                 continue
 
             if self._is_path_constructor(node):
-                if node.args and not _only_static_path_base(node):
+                if (
+                    node.args
+                    and not _only_static_path_base(node)
+                    and not _all_trailing_segments_constant_safe(node)
+                    and not self._is_temp_dir_expr(node)
+                    and not (
+                        len(node.args) == 1
+                        and isinstance(node.args[0], ast.Call)
+                        and (
+                            self._is_os_path_join(node.args[0])
+                            or self._is_path_constructor(node.args[0])
+                        )
+                        and (
+                            self._is_temp_dir_expr(node.args[0])
+                            or _all_trailing_segments_constant_safe(node.args[0])
+                        )
+                    )
+                ):
                     if any(
                         isinstance(arg, (ast.Name, ast.JoinedStr, ast.BinOp, ast.Call))
                         and not _only_static_path_base(arg)
@@ -434,6 +550,7 @@ class _ScopeScanner:
                 receiver = func.value
                 if (
                     not _only_static_path_base(receiver)
+                    and not self._is_temp_dir_expr(receiver)
                     and self._is_tainted_expr(receiver)
                 ):
                     self._emit(
@@ -456,6 +573,9 @@ def _scan_python(file_path: str, content: str) -> list[Finding]:
     os_aliases: set[str] = set()
     os_path_aliases: set[str] = set()
     join_aliases: set[str] = set()
+    tempfile_aliases: set[str] = set()
+    mkdtemp_aliases: set[str] = set()
+    tempdir_cls_aliases: set[str] = set()
 
     for node in tree.body:
         if isinstance(node, ast.Import):
@@ -464,6 +584,8 @@ def _scan_python(file_path: str, content: str) -> list[Finding]:
                     os_aliases.add(alias.asname or "os")
                 elif alias.name == "os.path":
                     os_path_aliases.add(alias.asname or "os.path")
+                elif alias.name == "tempfile":
+                    tempfile_aliases.add(alias.asname or "tempfile")
         elif isinstance(node, ast.ImportFrom):
             if node.module == "pathlib":
                 for alias in node.names:
@@ -477,6 +599,12 @@ def _scan_python(file_path: str, content: str) -> list[Finding]:
                 for alias in node.names:
                     if alias.name == "join":
                         join_aliases.add(alias.asname or "join")
+            elif node.module == "tempfile":
+                for alias in node.names:
+                    if alias.name == "mkdtemp":
+                        mkdtemp_aliases.add(alias.asname or "mkdtemp")
+                    elif alias.name == "TemporaryDirectory":
+                        tempdir_cls_aliases.add(alias.asname or "TemporaryDirectory")
 
     validated_helpers: set[str] = set()
     for node in ast.walk(tree):
@@ -485,6 +613,7 @@ def _scan_python(file_path: str, content: str) -> list[Finding]:
                 validated_helpers.add(node.name)
 
     findings: list[Finding] = []
+    module_temp_dirs: set[str] = set()
     module_stmts = [
         stmt
         for stmt in tree.body
@@ -500,8 +629,12 @@ def _scan_python(file_path: str, content: str) -> list[Finding]:
             os_aliases,
             os_path_aliases,
             join_aliases,
+            tempfile_aliases=tempfile_aliases,
+            mkdtemp_aliases=mkdtemp_aliases,
+            tempdir_cls_aliases=tempdir_cls_aliases,
         )
         mod_scanner.scan_statements(module_stmts)
+        module_temp_dirs = mod_scanner.temp_dir_vars
         findings.extend(mod_scanner.findings)
 
     for node in ast.walk(tree):
@@ -515,12 +648,23 @@ def _scan_python(file_path: str, content: str) -> list[Finding]:
                 os_aliases,
                 os_path_aliases,
                 join_aliases,
+                tempfile_aliases=tempfile_aliases,
+                mkdtemp_aliases=mkdtemp_aliases,
+                tempdir_cls_aliases=tempdir_cls_aliases,
+                initial_temp_dirs=module_temp_dirs,
                 is_tool_handler=_is_mcp_tool_function(node),
             )
             fn_scanner.scan_statements(node.body)
             findings.extend(fn_scanner.findings)
 
-    return findings
+    deduped: dict[tuple[str, int], Finding] = {}
+    for finding in findings:
+        key = (finding.rule_id, finding.line_number)
+        existing = deduped.get(key)
+        if existing is None or finding.severity.rank < existing.severity.rank:
+            deduped[key] = finding
+
+    return list(deduped.values())
 
 
 _JS_FS_CALL_RE = re.compile(
@@ -565,7 +709,14 @@ def _scan_js_ts(file_path: str, content: str) -> list[Finding]:
                 fixed_example=_FIXED_JS_EXAMPLE,
             )
         )
-    return findings
+    deduped: dict[tuple[str, int], Finding] = {}
+    for finding in findings:
+        key = (finding.rule_id, finding.line_number)
+        existing = deduped.get(key)
+        if existing is None or finding.severity.rank < existing.severity.rank:
+            deduped[key] = finding
+
+    return list(deduped.values())
 
 
 def scan_path_traversal(file_path: str, content: str) -> list[Finding]:
