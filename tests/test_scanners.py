@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import re
+import urllib.error
 import urllib.request
 import zipfile
 import zlib
@@ -471,6 +472,94 @@ def test_github_fetcher_zip_bomb_file_count_and_cleanup_guards(tmp_path: Path) -
                 pass
     assert len(created_dirs) == 1
     assert not created_dirs[0].exists()
+
+
+def test_github_archive_fallback_order_and_github_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sample_zip_buf = io.BytesIO()
+    with zipfile.ZipFile(sample_zip_buf, "w") as zf:
+        zf.writestr("repo-main/server.py", "print('ok')\n")
+    valid_zip_bytes = sample_zip_buf.getvalue()
+
+    def _run_with_success_on(success_url_fragment: str, token: str | None) -> list[tuple[str, dict[str, str]]]:
+        seen_requests: list[tuple[str, dict[str, str]]] = []
+        if token is not None:
+            monkeypatch.setenv("GITHUB_TOKEN", token)
+        else:
+            monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+
+        class _OkResp:
+            headers = {}
+
+            def __init__(self, final_url: str) -> None:
+                self._final_url = final_url
+                self._sent = False
+
+            def geturl(self) -> str:
+                return self._final_url
+
+            def read(self, size: int) -> bytes:
+                if self._sent:
+                    return b""
+                self._sent = True
+                return valid_zip_bytes
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _FakeOpener:
+            def open(self, req: urllib.request.Request, timeout: int = 15):
+                hdrs = {k.lower(): v for k, v in req.header_items()}
+                seen_requests.append((req.full_url, hdrs))
+                if success_url_fragment in req.full_url:
+                    return _OkResp(req.full_url)
+                raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+
+        with patch("mcp_audit.github_fetcher.urllib.request.build_opener", return_value=_FakeOpener()):
+            with fetch_github_repo("https://github.com/org/demo") as (repo_root, canonical):
+                assert canonical == "https://github.com/org/demo"
+                assert (repo_root / "server.py").exists()
+
+        return seen_requests
+
+    # 1. main.zip succeeds first without touching master.zip or REST API
+    calls_main = _run_with_success_on("refs/heads/main.zip", token="ghp_secret_tok")
+    assert [u for u, _ in calls_main] == [
+        "https://github.com/org/demo/archive/refs/heads/main.zip"
+    ]
+    assert calls_main[0][1]["user-agent"] == "mcp-audit/0.1.0"
+    assert "authorization" not in calls_main[0][1]
+
+    # 2. main.zip 404 -> tries master.zip without touching REST API
+    calls_master = _run_with_success_on("refs/heads/master.zip", token="ghp_secret_tok")
+    assert [u for u, _ in calls_master] == [
+        "https://github.com/org/demo/archive/refs/heads/main.zip",
+        "https://github.com/org/demo/archive/refs/heads/master.zip",
+    ]
+    assert "authorization" not in calls_master[1][1]
+
+    # 3. main.zip & master.zip 404 -> falls back to api.github.com with Bearer token
+    calls_api = _run_with_success_on("api.github.com/repos/org/demo/zipball", token="ghp_secret_tok")
+    assert [u for u, _ in calls_api] == [
+        "https://github.com/org/demo/archive/refs/heads/main.zip",
+        "https://github.com/org/demo/archive/refs/heads/master.zip",
+        "https://api.github.com/repos/org/demo/zipball",
+    ]
+    assert calls_api[2][1]["user-agent"] == "mcp-audit/0.1.0"
+    assert calls_api[2][1]["authorization"] == "Bearer ghp_secret_tok"
+
+    # 4. When GITHUB_TOKEN is unset, API fallback sends no Authorization header
+    calls_no_tok = _run_with_success_on("api.github.com/repos/org/demo/zipball", token=None)
+    assert "authorization" not in calls_no_tok[2][1]
+
+    # 5. All 404s raise GitHubFetchError cleanly
+    with pytest.raises(GitHubFetchError, match="not found"):
+        _run_with_success_on("never-matches", token=None)
 
 
 def test_url_scan_rate_limiting() -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import ipaddress
+import os
 import re
 import shutil
 import stat
@@ -45,6 +46,10 @@ _ALLOWED_HOSTS = frozenset(
 
 class GitHubFetchError(ValueError):
     """Raised when a GitHub repository URL is invalid or cannot be fetched safely."""
+
+
+class _ArchiveNotFoundError(GitHubFetchError):
+    """Internal marker raised when a candidate archive URL returns HTTP 404."""
 
 
 def _is_ip_literal(host: str) -> bool:
@@ -128,15 +133,33 @@ def parse_github_repo_url(url: str) -> tuple[str, str, str | None, str]:
     return owner, repo, ref, canonical
 
 
+def _build_archive_urls(owner: str, repo: str, ref: str | None) -> list[str]:
+    """Build ordered archive URLs preferring non-API GitHub zip archives first."""
+    if ref:
+        encoded_ref = urllib.parse.quote(ref, safe="")
+        encoded_path_ref = urllib.parse.quote(ref, safe="/")
+        return [
+            f"https://github.com/{owner}/{repo}/archive/refs/heads/{encoded_path_ref}.zip",
+            f"https://api.github.com/repos/{owner}/{repo}/zipball/{encoded_ref}",
+        ]
+    return [
+        f"https://github.com/{owner}/{repo}/archive/refs/heads/main.zip",
+        f"https://github.com/{owner}/{repo}/archive/refs/heads/master.zip",
+        f"https://api.github.com/repos/{owner}/{repo}/zipball",
+    ]
+
+
 def _download_zip_bytes(archive_url: str, max_bytes: int, timeout: int) -> bytes:
     opener = urllib.request.build_opener(_SafeGitHubRedirectHandler())
-    request = urllib.request.Request(
-        archive_url,
-        headers={
-            "User-Agent": "mcp-audit/0.1.0 (+https://github.com/mcp-audit)",
-            "Accept": "application/vnd.github+json",
-        },
-    )
+    headers: dict[str, str] = {"User-Agent": "mcp-audit/0.1.0"}
+    parsed_url = urllib.parse.urlparse(archive_url)
+    if (parsed_url.hostname or "").lower() == "api.github.com":
+        headers["Accept"] = "application/vnd.github+json"
+        token = os.getenv("GITHUB_TOKEN", "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+    request = urllib.request.Request(archive_url, headers=headers)
 
     try:
         with opener.open(request, timeout=timeout) as response:
@@ -170,7 +193,7 @@ def _download_zip_bytes(archive_url: str, max_bytes: int, timeout: int) -> bytes
         raise
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
-            raise GitHubFetchError(
+            raise _ArchiveNotFoundError(
                 "Repository or branch was not found (ensure the GitHub repository is public)."
             ) from exc
         if exc.code in {403, 429}:
@@ -180,6 +203,19 @@ def _download_zip_bytes(archive_url: str, max_bytes: int, timeout: int) -> bytes
         raise GitHubFetchError(f"GitHub HTTP error {exc.code}: {exc.reason}") from exc
     except urllib.error.URLError as exc:
         raise GitHubFetchError(f"Network error fetching repository: {exc.reason}") from exc
+
+
+def _download_with_fallbacks(archive_urls: list[str], max_bytes: int, timeout: int) -> bytes:
+    """Try each archive URL in order, falling back only when an endpoint returns 404."""
+    last_not_found: _ArchiveNotFoundError | None = None
+    for archive_url in archive_urls:
+        try:
+            return _download_zip_bytes(archive_url, max_bytes=max_bytes, timeout=timeout)
+        except _ArchiveNotFoundError as exc:
+            last_not_found = exc
+            continue
+    assert last_not_found is not None
+    raise last_not_found
 
 
 def _should_extract_entry(rel: Path, *, include_tests: bool = False) -> bool:
@@ -283,15 +319,11 @@ def fetch_github_repo(
     Automatically cleans up the temporary directory inside finally even on errors.
     """
     owner, repo, ref, canonical = parse_github_repo_url(url)
-    archive_url = (
-        f"https://api.github.com/repos/{owner}/{repo}/zipball/{urllib.parse.quote(ref, safe='')}"
-        if ref
-        else f"https://api.github.com/repos/{owner}/{repo}/zipball"
-    )
+    archive_urls = _build_archive_urls(owner, repo, ref)
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="mcp_audit_gh_"))
     try:
-        zip_bytes = _download_zip_bytes(archive_url, max_bytes=max_bytes, timeout=timeout)
+        zip_bytes = _download_with_fallbacks(archive_urls, max_bytes=max_bytes, timeout=timeout)
         repo_root = _safe_extract_zip(zip_bytes, tmp_dir, include_tests=include_tests)
         yield repo_root, canonical
     finally:
