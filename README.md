@@ -6,7 +6,7 @@
 
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-mcp--audit.onrender.com-10B981?style=flat-square&logo=render&logoColor=white)](https://mcp-audit.onrender.com)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-06B6D4?style=flat-square&logo=python&logoColor=white)
-![Tests: 29 passed](https://img.shields.io/badge/Tests-29%20passed-10B981?style=flat-square&logo=pytest&logoColor=white)
+[![CI](https://github.com/anarwade469-ship-it/mcp-audit/actions/workflows/ci.yml/badge.svg)](https://github.com/anarwade469-ship-it/mcp-audit/actions/workflows/ci.yml)
 ![Zero API Keys](https://img.shields.io/badge/Zero%20API%20Keys-100%25%20Deterministic-0B1020?style=flat-square)
 ![License: MIT](https://img.shields.io/badge/License-MIT-10B981?style=flat-square)
 
@@ -162,6 +162,9 @@ Open `http://127.0.0.1:8000` in your browser to:
 
 ```text
 mcp-audit/
+├── .github/
+│   └── workflows/
+│       └── ci.yml          # GitHub Actions pytest CI (Python 3.10 & 3.12)
 ├── assets/
 │   ├── banner.png          # Hero banner
 │   ├── dashboard.jpg       # Live Dark-Mode Web Scorecard screenshot
@@ -190,6 +193,7 @@ mcp-audit/
 │   └── safe_mcp.py         # Hardened reference MCP server
 ├── tests/
 │   └── test_scanners.py    # Comprehensive pytest suite (29 tests)
+├── LICENSE                 # MIT License
 ├── pyproject.toml
 ├── render.yaml             # 1-click Render deployment blueprint
 ├── requirements.txt
